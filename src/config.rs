@@ -35,6 +35,7 @@ pub const DEFAULT_ARTIFACT_NAMES: &[&str] = &[
 pub const PRUNE_DIRS: &[&str] = &[
     ".git",
     ".fonte",
+    ".tools",
     ".claude",
     ".pr-worktrees",
     ".cursor-worktrees",

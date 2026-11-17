@@ -275,7 +275,7 @@ pub(crate) fn is_artifact_candidate_dir(path: &Path, names: &HashSet<&str>) -> b
         return true;
     }
     if file_name == ".lake"
-        || file_name.ends_with(".dSYM")
+        || (file_name.ends_with(".dSYM") && !file_name.ends_with(".dylib.dSYM"))
         || file_name.ends_with("-target")
         || file_name.ends_with("_target")
         || file_name.starts_with("target-")
