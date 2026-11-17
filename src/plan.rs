@@ -243,6 +243,16 @@ pub fn regen_hint(path: &Path) -> String {
     if in_lake {
         return "lake build".into();
     }
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".dSYM"))
+    {
+        return "cargo build / cc (dsymutil)".into();
+    }
+    if has(path, "CMakeCache.txt") || has(path, "build.ninja") {
+        return "cmake --build".into();
+    }
     if path.file_name().is_some_and(|n| n == ".terraform") {
         return "terraform init".into();
     }

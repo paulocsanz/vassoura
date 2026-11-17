@@ -26,6 +26,7 @@ pub const DEFAULT_ARTIFACT_NAMES: &[&str] = &[
     "Pods",
     ".dart_tool",
     ".stack-work",
+    ".lake",
     "cmake-build-debug",
     "cmake-build-release",
 ];

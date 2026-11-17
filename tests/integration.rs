@@ -1097,4 +1097,76 @@ fn clean_allows_eviction_when_only_passive_directory_fd_is_open_but_blocks_cwd()
     assert_eq!(out.removed, 1);
 }
 
+#[test]
+fn daemon_evicts_artifacts_inside_claude_and_pr_worktree_containers_and_lake_dsym() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let root = tmp.path().join("projetos");
+    let repo = root.join("mono");
+
+    // Non-worktree .claude metadata must never be touched
+    let claude_meta = repo.join(".claude/projects/sess1/node_modules/keep.js");
+    mkfile(&claude_meta, 500);
+
+    // Worktree inside .claude/worktrees/<wt> with source file + node_modules
+    let wt = repo.join(".claude/worktrees/feature-a");
+    mkfile(&wt.join("src/index.ts"), 200);
+    mkfile(&wt.join("package.json"), 20);
+    mkfile(&wt.join("pnpm-lock.yaml"), 20);
+    mkfile(&wt.join("node_modules/pkg/a.js"), 10_000);
+
+    // Lean .lake build dir and macOS .dSYM bundle
+    let lake = repo.join("formal/lean/.lake");
+    mkfile(&lake.join("build/mod.olean"), 8_000);
+    let dsym = repo.join("proof/harness.dSYM");
+    mkfile(&dsym.join("Contents/Resources/DWARF/harness"), 6_000);
+
+    for p in [
+        &claude_meta,
+        &repo.join(".claude/projects/sess1/node_modules"),
+        &repo.join(".claude/projects/sess1"),
+        &wt.join("node_modules/pkg/a.js"),
+        &wt.join("node_modules/pkg"),
+        &wt.join("node_modules"),
+        &wt.join("src/index.ts"),
+        &wt.join("src"),
+        &wt,
+        &lake.join("build/mod.olean"),
+        &lake.join("build"),
+        &lake,
+        &dsym.join("Contents/Resources/DWARF/harness"),
+        &dsym.join("Contents/Resources/DWARF"),
+        &dsym.join("Contents/Resources"),
+        &dsym.join("Contents"),
+        &dsym,
+        &repo,
+        &root,
+    ] {
+        age_dir(p, 20);
+    }
+
+    let cfg = Config {
+        low_watermark_gib: 40.0,
+        until_free_gib: 100.0,
+        daemon: vassoura::config::DaemonCfg {
+            max_items_per_cycle: 20,
+            rate_limit_secs: 0,
+            notify: false,
+            ..vassoura::config::DaemonCfg::default()
+        },
+        ..sandbox_cfg(root.clone(), home.clone())
+    };
+
+    let gib = 1024u64 * 1024 * 1024;
+    let tight_disk = move || vassoura::disk::Disk { total: 200 * gib, free: 20 * gib };
+    let rep = vassoura::daemon::run_cycle_sampling(&cfg, tight_disk);
+
+    assert_eq!(rep.removed, 3, "evicts worktree node_modules + .lake + .dSYM: {:?}", rep.skipped);
+    assert!(!wt.join("node_modules").exists(), "worktree node_modules evicted");
+    assert!(wt.join("src/index.ts").exists(), "worktree source code strictly preserved");
+    assert!(claude_meta.exists(), "non-worktree .claude metadata strictly preserved");
+    assert!(!lake.exists(), ".lake evicted");
+    assert!(!dsym.exists(), ".dSYM evicted");
+}
 

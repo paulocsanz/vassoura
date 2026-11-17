@@ -149,6 +149,7 @@ pub fn scan_probe_missing(
     root_filter: Option<&Path>,
     already_measured: &HashSet<PathBuf>,
 ) -> Vec<Candidate> {
+    let names: HashSet<&str> = cfg.artifact_names.iter().map(|s| s.as_str()).collect();
     let mut out: Vec<Candidate> = Vec::new();
     for job in list_jobs(cfg, root_filter) {
         match job {
@@ -165,12 +166,9 @@ pub fn scan_probe_missing(
                     if !ft.is_dir() || ft.is_symlink() {
                         continue;
                     }
-                    let name = entry.file_name();
-                    if cfg.artifact_names.iter().any(|n| n == &name.to_string_lossy()) {
-                        let p = entry.path();
-                        if !already_measured.contains(&p) {
-                            out.push(measure_probe(&p, Class::Artifact));
-                        }
+                    let p = entry.path();
+                    if is_artifact_candidate_dir(&p, &names) && !already_measured.contains(&p) {
+                        out.push(measure_probe(&p, Class::Artifact));
                     }
                 }
             }
@@ -276,7 +274,9 @@ pub(crate) fn is_artifact_candidate_dir(path: &Path, names: &HashSet<&str>) -> b
     if names.contains(file_name) {
         return true;
     }
-    if file_name.ends_with("-target")
+    if file_name == ".lake"
+        || file_name.ends_with(".dSYM")
+        || file_name.ends_with("-target")
         || file_name.ends_with("_target")
         || file_name.starts_with("target-")
         || file_name.starts_with("target_")
@@ -285,10 +285,47 @@ pub(crate) fn is_artifact_candidate_dir(path: &Path, names: &HashSet<&str>) -> b
     {
         return true;
     }
+    if (file_name.starts_with("build-")
+        || file_name.ends_with("-build")
+        || file_name.starts_with("build_")
+        || file_name.ends_with("_build"))
+        && (path.join("CMakeCache.txt").exists() || path.join("build.ninja").exists())
+    {
+        return true;
+    }
     if path.join("CACHEDIR.TAG").exists() {
         return true;
     }
     false
+}
+
+/// When encountering a pruned worktree-container directory (`.claude`,
+/// `.pr-worktrees`, `.cursor-worktrees`), return the individual worktree
+/// checkout directories inside it so their internal build artifacts
+/// (`node_modules`, `target`, `.next`, `.turbo`, `.lake`) are still hunted
+/// and measured without ever walking non-worktree `.claude` metadata or
+/// treating the worktree checkout itself as an artifact.
+pub(crate) fn worktree_checkouts_in_pruned_dir(path: &Path, name: &str) -> Vec<PathBuf> {
+    let container = match name {
+        ".claude" => path.join("worktrees"),
+        ".pr-worktrees" | ".cursor-worktrees" => path.to_path_buf(),
+        _ => return Vec::new(),
+    };
+    let Ok(rd) = fs::read_dir(&container) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let wt = entry.path();
+        if is_writable_dir(&wt) {
+            out.push(wt);
+        }
+    }
+    out
 }
 
 /// True when `path` is a Cargo `target` directory (by name or `.rustc_info.json`)
@@ -327,7 +364,7 @@ fn push_cargo_profile_intermediates(
     prog: &mut Progress,
     out: &mut Vec<Candidate>,
 ) {
-    for sub_name in ["deps", "incremental", "build"] {
+    for sub_name in ["deps", "incremental", "build", "examples"] {
         let sub = profile_dir.join(sub_name);
         let Ok(md) = fs::symlink_metadata(&sub) else {
             continue;
@@ -779,30 +816,36 @@ fn split_root(dir: &Path, names: &HashSet<&str>, prune: &HashSet<&str>) -> Vec<S
         if !ft.is_dir() || ft.is_symlink() {
             continue;
         }
+        let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if prune.contains(name.as_ref()) {
+            for wt in worktree_checkouts_in_pruned_dir(&path, name.as_ref()) {
+                find_shallow_artifacts(&wt, 2, names, prune, &mut jobs);
+                jobs.push(ScanJob::Hunt(wt));
+            }
             continue;
         }
-        if names.contains(name.as_ref()) {
-            jobs.push(ScanJob::Measure { path: entry.path(), class: Class::Artifact });
-        } else if !entry.path().join(".git").exists() && has_sub_projects_or_repos(&entry.path()) {
+        if is_artifact_candidate_dir(&path, names) {
+            jobs.push(ScanJob::Measure { path, class: Class::Artifact });
+        } else if !path.join(".git").exists() && has_sub_projects_or_repos(&path) {
             // Container directory without its own .git (e.g. software/railway, software/estrutura):
             // split its immediate children into jobs so parallel workers can balance
             // sub-projects across the pool instead of one worker doing 100 repos alone.
-            let sub = split_root(&entry.path(), names, prune);
+            let sub = split_root(&path, names, prune);
             if sub.is_empty() {
-                jobs.push(ScanJob::Hunt(entry.path()));
+                jobs.push(ScanJob::Hunt(path));
             } else {
                 jobs.extend(sub);
             }
         } else {
             // Check for shallow artifacts in this repository/workspace directory
-            // up to depth 3 (e.g. pedradb/target, forja/engine/target, janela/escritorio/target)
-            // and promote them to Measure jobs so they are prioritized ahead of deep
-            // recursive Hunt scans.
-            find_shallow_artifacts(&entry.path(), 3, names, prune, &mut jobs);
-            jobs.push(ScanJob::Hunt(entry.path()));
+            // up to depth 5 (e.g. pedradb/target, forja/engine/target,
+            // janela/sdk/rust/jurioteca_cli/target, determinismo/bugbounty/*/*/*.dSYM,
+            // and .claude/worktrees/*/{node_modules,target,.turbo}) and promote them
+            // to Measure jobs so they run ahead of deep recursive Hunt scans.
+            find_shallow_artifacts(&path, 5, names, prune, &mut jobs);
+            jobs.push(ScanJob::Hunt(path));
         }
     }
     jobs
@@ -819,23 +862,34 @@ fn find_shallow_artifacts(
         return;
     }
     let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut subdirs_to_descend = Vec::new();
     for entry in rd.flatten() {
         let Ok(ft) = entry.file_type() else { continue };
         if !ft.is_dir() || ft.is_symlink() {
             continue;
         }
+        let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if prune.contains(name_str.as_ref()) {
+            for wt in worktree_checkouts_in_pruned_dir(&path, name_str.as_ref()) {
+                find_shallow_artifacts(&wt, 2, names, prune, jobs);
+            }
             continue;
         }
-        if names.contains(name_str.as_ref()) {
+        if is_artifact_candidate_dir(&path, names) {
             jobs.push(ScanJob::Measure {
-                path: entry.path(),
+                path,
                 class: Class::Artifact,
             });
         } else if depth > 1 {
-            find_shallow_artifacts(&entry.path(), depth - 1, names, prune, jobs);
+            subdirs_to_descend.push(path);
+        }
+    }
+    // Avoid descending into huge data buckets (> 128 non-artifact subdirectories) at deeper levels
+    if depth > 3 || subdirs_to_descend.len() <= 128 {
+        for sub in subdirs_to_descend {
+            find_shallow_artifacts(&sub, depth - 1, names, prune, jobs);
         }
     }
 }
@@ -864,20 +918,24 @@ pub(crate) fn hunt_emit(
         if !ft.is_dir() || ft.is_symlink() {
             continue;
         }
+        let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if prune.contains(name.as_ref()) {
+            for wt in worktree_checkouts_in_pruned_dir(&path, name.as_ref()) {
+                hunt_emit(&wt, names, prune, prog, budgeted, beat, on_cand);
+            }
             continue;
         }
-        if names.contains(name.as_ref()) {
+        if is_artifact_candidate_dir(&path, names) {
             let c = if budgeted {
-                measure_budgeted(&entry.path(), Class::Artifact, prog, &mut |c| beat(Some(c)))
+                measure_budgeted(&path, Class::Artifact, prog, &mut |c| beat(Some(c)))
             } else {
-                measure(&entry.path(), Class::Artifact, prog)
+                measure(&path, Class::Artifact, prog)
             };
             on_cand(c);
         } else {
-            hunt_emit(&entry.path(), names, prune, prog, budgeted, beat, on_cand);
+            hunt_emit(&path, names, prune, prog, budgeted, beat, on_cand);
         }
     }
 }
@@ -1431,5 +1489,68 @@ mod tests {
             .position(|j| matches!(j, ScanJob::Measure { class: Class::AppCache, .. }))
             .expect("cache measure job");
         assert!(first_artifact < first_cache, "Artifact Measure jobs must precede AppCache Measure jobs");
+    }
+
+    #[test]
+    fn worktree_containers_expose_internal_artifacts_while_pruning_claude_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sw = tmp.path().join("software");
+        let repo = sw.join("railway/mono");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+
+        // Non-worktree .claude metadata (even with a fake node_modules name inside projects) is pruned
+        mk(&repo.join(".claude/projects/session-1/node_modules/fake.js"), 500, 30);
+
+        // Worktrees inside .claude/worktrees and .pr-worktrees have real internal artifacts
+        let wt1_nm = repo.join(".claude/worktrees/wt-alpha/node_modules");
+        let wt2_nm = repo.join(".pr-worktrees/pr-123/node_modules");
+        mk(&wt1_nm.join("pkg/index.js"), 4_000, 20);
+        mk(&wt2_nm.join("pkg/index.js"), 6_000, 20);
+
+        // Deep subproject target (depth 4 inside repo: sdk/rust/cli/target) + .lake + .dSYM + target-*
+        let deep_target = repo.join("sdk/rust/cli/target");
+        let lake_dir = repo.join("formal/lean/.lake");
+        let dsym_dir = repo.join("proof/fuzz_target.dSYM");
+        let custom_target = repo.join("engine/target-kernel");
+        mk(&deep_target.join("debug/lib.rlib"), 8_000, 15);
+        mk(&lake_dir.join("build/lib.olean"), 5_000, 15);
+        mk(&dsym_dir.join("Contents/Resources/DWARF/fuzz_target"), 7_000, 15);
+        mk(&custom_target.join("debug/kern.rlib"), 9_000, 15);
+
+        let cfg = Config {
+            artifact_roots: vec![sw],
+            app_cache_roots: vec![],
+            worktree_repos: vec![],
+            ..Config::default()
+        };
+
+        let jobs = list_jobs(&cfg, None);
+        let measure_paths: HashSet<PathBuf> = jobs
+            .into_iter()
+            .filter_map(|j| match j {
+                ScanJob::Measure { path, class: Class::Artifact } => Some(path),
+                _ => None,
+            })
+            .collect();
+
+        assert!(measure_paths.contains(&wt1_nm), "node_modules inside .claude/worktrees/<wt> must be promoted");
+        assert!(measure_paths.contains(&wt2_nm), "node_modules inside .pr-worktrees/<wt> must be promoted");
+        assert!(measure_paths.contains(&deep_target), "depth-4 sdk/rust/cli/target must be promoted");
+        assert!(measure_paths.contains(&lake_dir), ".lake directory must be promoted");
+        assert!(measure_paths.contains(&dsym_dir), ".dSYM directory must be promoted");
+        assert!(measure_paths.contains(&custom_target), "target-kernel directory must be promoted");
+
+        let scanned = scan_inprocess(&cfg, None, true);
+        let scanned_paths: HashSet<PathBuf> = scanned.into_iter().map(|c| c.path).collect();
+        assert!(scanned_paths.contains(&wt1_nm));
+        assert!(scanned_paths.contains(&wt2_nm));
+        assert!(scanned_paths.contains(&deep_target));
+        assert!(scanned_paths.contains(&lake_dir));
+        assert!(scanned_paths.contains(&dsym_dir));
+        assert!(scanned_paths.contains(&custom_target));
+        assert!(
+            !scanned_paths.contains(&repo.join(".claude/projects/session-1/node_modules")),
+            "non-worktree .claude metadata must remain strictly pruned"
+        );
     }
 }

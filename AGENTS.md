@@ -56,12 +56,13 @@ Watermarked build-artifact collector (Rust CLI + daemon).
    Evaluating gates against thousands of candidates causes lsof timeouts and git contention
    under I/O pressure. On emergency disk pressure, lsof timeouts do not block regenerable
    artifact eviction.
-10. **monorepo-subproject-promotion** (2026-10 incident): monorepo or container
+10. **monorepo-subproject-promotion** (2026-10 / 2026-11 incident): monorepo or container
    workspaces with subproject build artifacts (e.g. `forja/engine/target`,
-   `janela/escritorio/target`, or subprojects inside non-git container dirs)
-   promote shallow artifacts down to depth 3 to `ScanJob::Measure` immediately.
-   This ensures multi-gigabyte subproject build artifacts run in the first 500ms
-   of the scan rather than starving behind thousands of app cache items in `Hunt`.
+   `forja/engine/target-kernel`, `janela/sdk/rust/jurioteca_cli/target`, `.lake`, `*.dSYM`,
+   or CMake `build-*`) promote shallow artifacts down to depth 5 to `ScanJob::Measure`
+   immediately via `is_artifact_candidate_dir`. This ensures multi-gigabyte subproject
+   build artifacts run in the first 500ms of the scan rather than starving behind deep
+   `Hunt` walks that hit the 45s cycle deadline.
 11. **transient-search-watcher-and-virtiofs-gate-isolation** (2026-10 incident): transient
    read-only searches/scanners (`grep`, `rg`, `find`, `bfs`, `fd`, `du`, `ncdu`, `dust`,
    `tree`, `ls`, `eza`, `mdworker`, `watchman`), passive directory descriptors (`lsof`
@@ -76,9 +77,16 @@ Watermarked build-artifact collector (Rust CLI + daemon).
    `target/` directory is skipped because a long-running service binary (`target/<profile>/<bin>`)
    is executing or one profile is young while others are cold, and no active Cargo build lock
    (`.cargo-lock` / `.cargo-build-lock`) is open in `lsof`, pure intermediate subtrees
-   (`<profile>/{deps, incremental, build}` and unpinned cross-target `<triple>` directories)
+   (`<profile>/{deps, incremental, build, examples}` and unpinned cross-target `<triple>` directories)
    are salvaged as independent `Class::Artifact` candidates subject to full age, `lsof`,
    re-stat `mtime`, and ledger invariants — never touching top-level linked binaries.
+13. **worktree-internal-artifact-harvesting** (2026-11-17 incident): while `.claude`
+   metadata (`projects/`, `todos/`) and worktree source checkouts themselves are protected
+   by `PRUNE_DIRS` / `Class::Worktree` rules, worktree checkouts inside `.claude/worktrees/<wt>`,
+   `.pr-worktrees/<wt>`, and `.cursor-worktrees/<wt>` are traversed for internal regenerable
+   `Class::Artifact` directories (`node_modules`, `target`, `.next`, `.turbo`, `.lake`).
+   This prevents 50+ GiB of `node_modules` inside young or dirty worktrees from hiding
+   permanently behind `PRUNE_DIRS`.
 
 ## Working rules
 
