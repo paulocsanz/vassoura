@@ -103,15 +103,52 @@ pub fn scan_with_health(
     quiet: bool,
     deadline: Option<std::time::Duration>,
 ) -> (Vec<Candidate>, crate::scan_pool::ScanHealth) {
+    let (v, health, _) = scan_with_health_inner(cfg, root_filter, quiet, deadline, false, false);
+    (v, health)
+}
+
+/// Parallel scan that enumerates `list_jobs` once, optionally reusing those jobs for
+/// shallow missing-candidate probing on emergency or deadline-truncated cycles.
+/// Returns `(candidates, health, workers_yielded_none_before_probe)`.
+pub fn scan_with_health_and_probe(
+    cfg: &Config,
+    root_filter: Option<&Path>,
+    quiet: bool,
+    deadline: Option<std::time::Duration>,
+    probe_missing: bool,
+) -> (Vec<Candidate>, crate::scan_pool::ScanHealth, bool) {
+    scan_with_health_inner(cfg, root_filter, quiet, deadline, probe_missing, true)
+}
+
+fn scan_with_health_inner(
+    cfg: &Config,
+    root_filter: Option<&Path>,
+    quiet: bool,
+    deadline: Option<std::time::Duration>,
+    always_probe: bool,
+    probe_on_truncated: bool,
+) -> (Vec<Candidate>, crate::scan_pool::ScanHealth, bool) {
     if let Some(exe) = vassoura_exe() {
-        match crate::scan_pool::run(&exe, cfg, root_filter, deadline) {
-            Ok((v, health)) => return (v, health),
+        let jobs = list_jobs(cfg, root_filter);
+        match crate::scan_pool::run_with_jobs(&exe, cfg, jobs.clone(), deadline) {
+            Ok((mut v, health)) => {
+                let workers_empty = v.is_empty();
+                let truncated = health.jobs_uncompleted > 0 || health.deadline_stopped > 0;
+                if always_probe || (probe_on_truncated && truncated) {
+                    let already: HashSet<PathBuf> = v.iter().map(|c| c.path.clone()).collect();
+                    v.extend(scan_probe_missing_jobs(cfg, &jobs, &already));
+                }
+                return (v, health, workers_empty);
+            }
             Err(e) => eprintln!("# warning: parallel scan unavailable ({e}); scanning in-process"),
         }
     }
+    let v = scan_inprocess(cfg, root_filter, quiet);
+    let empty = v.is_empty();
     (
-        scan_inprocess(cfg, root_filter, quiet),
+        v,
         crate::scan_pool::ScanHealth { in_process_fallback: true, ..Default::default() },
+        empty,
     )
 }
 
@@ -149,25 +186,34 @@ pub fn scan_probe_missing(
     root_filter: Option<&Path>,
     already_measured: &HashSet<PathBuf>,
 ) -> Vec<Candidate> {
+    let jobs = list_jobs(cfg, root_filter);
+    scan_probe_missing_jobs(cfg, &jobs, already_measured)
+}
+
+pub(crate) fn scan_probe_missing_jobs(
+    cfg: &Config,
+    jobs: &[ScanJob],
+    already_measured: &HashSet<PathBuf>,
+) -> Vec<Candidate> {
     let names: HashSet<&str> = cfg.artifact_names.iter().map(|s| s.as_str()).collect();
     let mut out: Vec<Candidate> = Vec::new();
-    for job in list_jobs(cfg, root_filter) {
+    for job in jobs {
         match job {
             ScanJob::Measure { path, class } => {
-                if !already_measured.contains(&path) {
-                    out.push(measure_probe(&path, class));
+                if !already_measured.contains(path) {
+                    out.push(measure_probe(path, *class));
                 }
             }
             ScanJob::Hunt(dir) => {
                 // one level only: regenerable-named children, nothing deeper
-                let Ok(rd) = fs::read_dir(&dir) else { continue };
+                let Ok(rd) = fs::read_dir(dir) else { continue };
                 for entry in rd.flatten() {
                     let Ok(ft) = entry.file_type() else { continue };
                     if !ft.is_dir() || ft.is_symlink() {
                         continue;
                     }
                     let p = entry.path();
-                    if is_artifact_candidate_dir(&p, &names) && !already_measured.contains(&p) {
+                    if is_artifact_candidate_dir_fast(&p, &names, false) && !already_measured.contains(&p) {
                         out.push(measure_probe(&p, Class::Artifact));
                     }
                 }
@@ -268,6 +314,14 @@ fn scan_inprocess(cfg: &Config, root_filter: Option<&Path>, quiet: bool) -> Vec<
 }
 
 pub(crate) fn is_artifact_candidate_dir(path: &Path, names: &HashSet<&str>) -> bool {
+    is_artifact_candidate_dir_fast(path, names, true)
+}
+
+pub(crate) fn is_artifact_candidate_dir_fast(
+    path: &Path,
+    names: &HashSet<&str>,
+    check_cachedir_tag: bool,
+) -> bool {
     let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
@@ -293,7 +347,7 @@ pub(crate) fn is_artifact_candidate_dir(path: &Path, names: &HashSet<&str>) -> b
     {
         return true;
     }
-    if path.join("CACHEDIR.TAG").exists() {
+    if check_cachedir_tag && path.join("CACHEDIR.TAG").exists() {
         return true;
     }
     false
@@ -682,9 +736,30 @@ pub(crate) fn accept(cfg: &Config, mut out: Vec<Candidate>) -> Vec<Candidate> {
 
 /// One unit of parallel work: a project tree to hunt, or a single
 /// cache/artifact directory to measure.
+#[derive(Clone)]
 pub(crate) enum ScanJob {
     Hunt(PathBuf),
     Measure { path: PathBuf, class: Class },
+}
+
+struct ShallowBudget {
+    visited_total: usize,
+    max_total: usize,
+    deadline: std::time::Instant,
+}
+
+impl ShallowBudget {
+    fn new() -> Self {
+        Self {
+            visited_total: 0,
+            max_total: 4_000,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
+        }
+    }
+
+    fn exhausted(&self) -> bool {
+        self.visited_total >= self.max_total || std::time::Instant::now() >= self.deadline
+    }
 }
 
 /// Top-level jobs. A wedge inside one job must not be the whole scan,
@@ -697,6 +772,7 @@ pub(crate) fn list_jobs(cfg: &Config, root_filter: Option<&Path>) -> Vec<ScanJob
     let mut worktree_measure_jobs = Vec::new();
     let mut hunt_jobs = Vec::new();
 
+    let mut budget = ShallowBudget::new();
     for root in &cfg.artifact_roots {
         let root = expand(root);
         if !root.is_dir() {
@@ -708,7 +784,7 @@ pub(crate) fn list_jobs(cfg: &Config, root_filter: Option<&Path>) -> Vec<ScanJob
             Some(_) => continue,
             None => root.clone(),
         };
-        for job in split_root(&scan_from, &names, &prune) {
+        for job in split_root(&scan_from, &names, &prune, 0, &mut budget) {
             match job {
                 ScanJob::Measure { .. } => artifact_measure_jobs.push(job),
                 ScanJob::Hunt(..) => hunt_jobs.push(job),
@@ -808,7 +884,13 @@ fn has_sub_projects_or_repos(dir: &Path) -> bool {
     false
 }
 
-fn split_root(dir: &Path, names: &HashSet<&str>, prune: &HashSet<&str>) -> Vec<ScanJob> {
+fn split_root(
+    dir: &Path,
+    names: &HashSet<&str>,
+    prune: &HashSet<&str>,
+    container_depth: usize,
+    budget: &mut ShallowBudget,
+) -> Vec<ScanJob> {
     let mut jobs = Vec::new();
     let Ok(rd) = fs::read_dir(dir) else { return jobs };
     for entry in rd.flatten() {
@@ -821,18 +903,21 @@ fn split_root(dir: &Path, names: &HashSet<&str>, prune: &HashSet<&str>) -> Vec<S
         let name = name.to_string_lossy();
         if prune.contains(name.as_ref()) {
             for wt in worktree_checkouts_in_pruned_dir(&path, name.as_ref()) {
-                find_shallow_artifacts(&wt, 2, names, prune, &mut jobs);
+                find_shallow_artifacts(&wt, 2, names, prune, &mut jobs, budget);
                 jobs.push(ScanJob::Hunt(wt));
             }
             continue;
         }
         if is_artifact_candidate_dir(&path, names) {
             jobs.push(ScanJob::Measure { path, class: Class::Artifact });
-        } else if !path.join(".git").exists() && has_sub_projects_or_repos(&path) {
+        } else if container_depth < 2
+            && !path.join(".git").exists()
+            && has_sub_projects_or_repos(&path)
+        {
             // Container directory without its own .git (e.g. software/railway, software/estrutura):
             // split its immediate children into jobs so parallel workers can balance
             // sub-projects across the pool instead of one worker doing 100 repos alone.
-            let sub = split_root(&path, names, prune);
+            let sub = split_root(&path, names, prune, container_depth + 1, budget);
             if sub.is_empty() {
                 jobs.push(ScanJob::Hunt(path));
             } else {
@@ -844,7 +929,7 @@ fn split_root(dir: &Path, names: &HashSet<&str>, prune: &HashSet<&str>) -> Vec<S
             // janela/sdk/rust/jurioteca_cli/target, determinismo/bugbounty/*/*/*.dSYM,
             // and .claude/worktrees/*/{node_modules,target,.turbo}) and promote them
             // to Measure jobs so they run ahead of deep recursive Hunt scans.
-            find_shallow_artifacts(&path, 5, names, prune, &mut jobs);
+            find_shallow_artifacts(&path, 5, names, prune, &mut jobs, budget);
             jobs.push(ScanJob::Hunt(path));
         }
     }
@@ -857,39 +942,70 @@ fn find_shallow_artifacts(
     names: &HashSet<&str>,
     prune: &HashSet<&str>,
     jobs: &mut Vec<ScanJob>,
+    budget: &mut ShallowBudget,
 ) {
+    use std::collections::VecDeque;
     if depth == 0 {
         return;
     }
-    let Ok(rd) = fs::read_dir(dir) else { return };
-    let mut subdirs_to_descend = Vec::new();
-    for entry in rd.flatten() {
-        let Ok(ft) = entry.file_type() else { continue };
-        if !ft.is_dir() || ft.is_symlink() {
-            continue;
+    let mut queue = VecDeque::new();
+    queue.push_back((dir.to_path_buf(), depth));
+    let mut per_root_visited = 0usize;
+
+    while let Some((cur, rem_depth)) = queue.pop_front() {
+        // Always allow direct top-level inspection of the repo root (`cur == dir`)
+        // so shallow repo targets are promoted even if earlier container repos hit `budget`.
+        if cur != dir && (per_root_visited >= 400 || budget.exhausted()) {
+            break;
         }
-        let path = entry.path();
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if prune.contains(name_str.as_ref()) {
-            for wt in worktree_checkouts_in_pruned_dir(&path, name_str.as_ref()) {
-                find_shallow_artifacts(&wt, 2, names, prune, jobs);
+        per_root_visited += 1;
+        budget.visited_total += 1;
+        let Ok(rd) = fs::read_dir(&cur) else { continue };
+        let check_cachedir_tag = rem_depth >= 4;
+        let mut subdirs_to_descend = Vec::new();
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            if !ft.is_dir() || ft.is_symlink() {
+                continue;
             }
-            continue;
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if prune.contains(name_str.as_ref()) {
+                for wt in worktree_checkouts_in_pruned_dir(&path, name_str.as_ref()) {
+                    let Ok(wt_rd) = fs::read_dir(&wt) else { continue };
+                    for wt_entry in wt_rd.flatten() {
+                        let Ok(wt_ft) = wt_entry.file_type() else { continue };
+                        if !wt_ft.is_dir() || wt_ft.is_symlink() {
+                            continue;
+                        }
+                        let wt_child = wt_entry.path();
+                        if is_artifact_candidate_dir_fast(&wt_child, names, false) {
+                            jobs.push(ScanJob::Measure {
+                                path: wt_child,
+                                class: Class::Artifact,
+                            });
+                        } else if !budget.exhausted() && per_root_visited < 400 {
+                            queue.push_back((wt_child, 1));
+                        }
+                    }
+                }
+                continue;
+            }
+            if is_artifact_candidate_dir_fast(&path, names, check_cachedir_tag) {
+                jobs.push(ScanJob::Measure {
+                    path,
+                    class: Class::Artifact,
+                });
+            } else if rem_depth > 1 {
+                subdirs_to_descend.push(path);
+            }
         }
-        if is_artifact_candidate_dir(&path, names) {
-            jobs.push(ScanJob::Measure {
-                path,
-                class: Class::Artifact,
-            });
-        } else if depth > 1 {
-            subdirs_to_descend.push(path);
-        }
-    }
-    // Avoid descending into huge data buckets (> 128 non-artifact subdirectories) at deeper levels
-    if depth > 3 || subdirs_to_descend.len() <= 128 {
-        for sub in subdirs_to_descend {
-            find_shallow_artifacts(&sub, depth - 1, names, prune, jobs);
+        // Avoid descending into huge data buckets or source trees (> 64 non-artifact subdirs)
+        if subdirs_to_descend.len() <= 64 {
+            for sub in subdirs_to_descend {
+                queue.push_back((sub, rem_depth - 1));
+            }
         }
     }
 }
@@ -1552,5 +1668,59 @@ mod tests {
             !scanned_paths.contains(&repo.join(".claude/projects/session-1/node_modules")),
             "non-worktree .claude metadata must remain strictly pruned"
         );
+    }
+
+    #[test]
+    fn list_jobs_respects_fanout_and_budget_on_wide_trees_while_promoting_shallow_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sw = tmp.path().join("software");
+
+        // Wide data-bucket repo (> 64 non-artifact subdirs at depth 1) with a shallow `target`
+        // AND a deep hidden `target` inside one of the >64 wide buckets (which must NOT be descended)
+        let wide_repo = sw.join("wide_repo");
+        fs::create_dir_all(wide_repo.join(".git")).unwrap();
+        mk(&wide_repo.join("target/debug/app.rlib"), 4_000, 10);
+        for i in 0..80 {
+            let bucket = wide_repo.join(format!("shard-{i:03}/sub/target"));
+            fs::create_dir_all(&bucket).unwrap();
+        }
+
+        // Shallow subproject targets in a normal repo still promote
+        let mono = sw.join("mono");
+        fs::create_dir_all(mono.join(".git")).unwrap();
+        let deep_target = mono.join("sdk/rust/cli/target");
+        let lake_dir = mono.join("formal/lean/.lake");
+        let dsym_dir = mono.join("proof/harness.dSYM");
+        let wt_nm = mono.join(".claude/worktrees/wt-1/node_modules");
+        mk(&deep_target.join("debug/lib.rlib"), 4_000, 10);
+        mk(&lake_dir.join("build/mod.olean"), 4_000, 10);
+        mk(&dsym_dir.join("Contents/Resources/DWARF/harness"), 4_000, 10);
+        mk(&wt_nm.join("pkg/index.js"), 4_000, 10);
+
+        let cfg = Config {
+            artifact_roots: vec![sw],
+            app_cache_roots: vec![],
+            worktree_repos: vec![],
+            ..Config::default()
+        };
+
+        let jobs = list_jobs(&cfg, None);
+        let measure_paths: HashSet<PathBuf> = jobs
+            .into_iter()
+            .filter_map(|j| match j {
+                ScanJob::Measure { path, class: Class::Artifact } => Some(path),
+                _ => None,
+            })
+            .collect();
+
+        assert!(measure_paths.contains(&wide_repo.join("target")), "top-level target promoted even in wide repo");
+        assert!(
+            !measure_paths.contains(&wide_repo.join("shard-000/sub/target")),
+            "wide >64 fanout tree must not be descended synchronously in list_jobs"
+        );
+        assert!(measure_paths.contains(&deep_target));
+        assert!(measure_paths.contains(&lake_dir));
+        assert!(measure_paths.contains(&dsym_dir));
+        assert!(measure_paths.contains(&wt_nm));
     }
 }

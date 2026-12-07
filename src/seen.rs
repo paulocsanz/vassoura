@@ -269,6 +269,28 @@ impl SeenDb {
             self.eviction_history.clear();
         }
     }
+
+    /// Prune stale entries for paths that no longer exist on disk, provided
+    /// `last_seen` is older than 7 days and `last_removed` is `None` or older
+    /// than 14 days (strictly preserving the 7-day churn guard).
+    pub fn prune_stale(&mut self, now: SystemTime) {
+        let seven_days = std::time::Duration::from_secs(7 * 86_400);
+        let fourteen_days = std::time::Duration::from_secs(14 * 86_400);
+        self.entries.retain(|path, entry| {
+            let unseen_long = now.duration_since(entry.last_seen).unwrap_or_default() >= seven_days;
+            if !unseen_long {
+                return true;
+            }
+            let removal_old = match entry.last_removed {
+                None => true,
+                Some(removed_at) => now.duration_since(removed_at).unwrap_or_default() >= fourteen_days,
+            };
+            if !removal_old {
+                return true;
+            }
+            Path::new(path).exists()
+        });
+    }
 }
 
 #[cfg(test)]
@@ -437,5 +459,65 @@ mod tests {
         assert!(db.in_backoff(now + cap).is_none(), "backoff expires");
         db.clear_backoff();
         assert_eq!((db.backoff_until, db.backoff_count, db.eviction_history.len()), (None, 0, 0));
+    }
+
+    #[test]
+    fn prune_stale_removes_missing_old_entries_but_preserves_existing_and_churn_guarded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let ten_days_ago = now - Duration::from_secs(10 * 86_400);
+        let five_days_ago = now - Duration::from_secs(5 * 86_400);
+        let twenty_days_ago = now - Duration::from_secs(20 * 86_400);
+
+        let existing = tmp.path().join("still-here/target");
+        std::fs::create_dir_all(&existing).unwrap();
+        let missing_old = tmp.path().join("gone-old/target");
+        let missing_recent = tmp.path().join("gone-recent/target");
+        let missing_churn_guarded = tmp.path().join("gone-churn/target");
+        let missing_old_removal = tmp.path().join("gone-ancient-removal/target");
+
+        let mut db = SeenDb::default();
+        db.entries.insert(
+            existing.display().to_string(),
+            SeenEntry { last_seen: ten_days_ago, last_mtime: ten_days_ago, last_removed: None },
+        );
+        db.entries.insert(
+            missing_old.display().to_string(),
+            SeenEntry { last_seen: ten_days_ago, last_mtime: ten_days_ago, last_removed: None },
+        );
+        db.entries.insert(
+            missing_recent.display().to_string(),
+            SeenEntry { last_seen: five_days_ago, last_mtime: five_days_ago, last_removed: None },
+        );
+        db.entries.insert(
+            missing_churn_guarded.display().to_string(),
+            SeenEntry {
+                last_seen: ten_days_ago,
+                last_mtime: ten_days_ago,
+                last_removed: Some(five_days_ago),
+            },
+        );
+        db.entries.insert(
+            missing_old_removal.display().to_string(),
+            SeenEntry {
+                last_seen: twenty_days_ago,
+                last_mtime: twenty_days_ago,
+                last_removed: Some(twenty_days_ago),
+            },
+        );
+
+        db.prune_stale(now);
+
+        assert!(db.entries.contains_key(&existing.display().to_string()), "existing path kept");
+        assert!(!db.entries.contains_key(&missing_old.display().to_string()), "missing old path pruned");
+        assert!(db.entries.contains_key(&missing_recent.display().to_string()), "recent missing kept");
+        assert!(
+            db.entries.contains_key(&missing_churn_guarded.display().to_string()),
+            "missing path inside 14d removal window preserved for churn guard"
+        );
+        assert!(
+            !db.entries.contains_key(&missing_old_removal.display().to_string()),
+            "missing path past 14d removal window pruned"
+        );
     }
 }

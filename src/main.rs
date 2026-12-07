@@ -461,7 +461,13 @@ fn wait_between_cycles(cfg: &config::Config, last_rep: &daemon::CycleReport) -> 
         let low = (cfg.low_watermark_gib * GIB as f64) as u64;
         let high = (cfg.until_free_gib * GIB as f64) as u64;
         let emergency_free_bytes = (vassoura::config::EMERGENCY_FREE_GIB_FLOOR * GIB as f64) as u64;
-        if d.free < low || d.used_percent() >= daemon::FAST_PROBE_USED_PERCENT || d.free < emergency_free_bytes {
+        let imminent_enospc = d.free < 5 * GIB;
+        let active_plunge = last_rep.free_after.saturating_sub(d.free) >= 2 * GIB;
+        let had_yield =
+            last_rep.removed > 0 || (last_rep.rate_limited && last_rep.eligible_bytes >= GIB);
+        if (d.free < low || d.used_percent() >= daemon::FAST_PROBE_USED_PERCENT || d.free < emergency_free_bytes)
+            && (imminent_enospc || active_plunge || had_yield)
+        {
             println!(
                 "  → fast probe: {} free ({:.1}% used >= {:.0}% or below low {} GiB / floor {} GiB) · waking daemon to act immediately",
                 human(d.free),

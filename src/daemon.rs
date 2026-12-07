@@ -341,22 +341,16 @@ pub fn run_cycle_sampling_opts(
             walk::scan_probe(cfg, None)
         }
         ScanMode::Full => {
-            let (mut c, health) = walk::scan_with_health(cfg, None, true, deadline);
+            let (c, health, workers_empty) =
+                walk::scan_with_health_and_probe(cfg, None, true, deadline, is_emergency);
             // a full scan that lost its workers measured nothing: degraded
             // even in full mode, so the report never lies about coverage
             let lost = health.worker_deaths + health.silence_kills + health.spawn_failures + health.deadline_stopped;
             let truncated = health.jobs_uncompleted > 0 || health.deadline_stopped > 0;
-            if c.is_empty() && (lost > 0 || health.in_process_fallback) {
+            if workers_empty && (lost > 0 || health.in_process_fallback) {
                 rep.degraded = true;
             } else if truncated {
                 rep.deadline_truncated = true;
-            }
-            if is_emergency || truncated {
-                let already: std::collections::HashSet<std::path::PathBuf> =
-                    c.iter().map(|existing| existing.path.clone()).collect();
-                for pc in walk::scan_probe_missing(cfg, None, &already) {
-                    c.push(pc);
-                }
             }
             rep.health = health;
             c
@@ -533,6 +527,7 @@ pub fn run_cycle_sampling_opts(
         }
     }
 
+    seen.prune_stale(now);
     if let Err(e) = seen.persist(&crate::config::expand(&cfg.seen_db)) {
         eprintln!("# warning: seen.db {}: {e}", cfg.seen_db.display());
     }

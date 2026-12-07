@@ -35,8 +35,17 @@ pub fn run(
     root_filter: Option<&Path>,
     deadline: Option<Duration>,
 ) -> Result<(Vec<Candidate>, ScanHealth), String> {
+    let jobs = walk::list_jobs(cfg, root_filter);
+    run_with_jobs(exe, cfg, jobs, deadline)
+}
+
+pub(crate) fn run_with_jobs(
+    exe: &Path,
+    cfg: &Config,
+    mut jobs: Vec<ScanJob>,
+    deadline: Option<Duration>,
+) -> Result<(Vec<Candidate>, ScanHealth), String> {
     let names: Vec<String> = cfg.artifact_names.clone();
-    let mut jobs = walk::list_jobs(cfg, root_filter);
     if jobs.is_empty() {
         return Ok((Vec::new(), ScanHealth::default()));
     }

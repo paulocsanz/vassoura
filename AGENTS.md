@@ -87,6 +87,14 @@ Watermarked build-artifact collector (Rust CLI + daemon).
    `Class::Artifact` directories (`node_modules`, `target`, `.next`, `.turbo`, `.lake`).
    This prevents 50+ GiB of `node_modules` inside young or dirty worktrees from hiding
    permanently behind `PRUNE_DIRS`.
+14. **bounded-job-enumeration-and-no-spin** (2026-12-07 incident): synchronous
+   `list_jobs` enumeration runs once per cycle, avoids `CACHEDIR.TAG` `stat` calls
+   below the top 2 levels of a repo, enforces a strict BFS per-root visit cap (`400`),
+   a 64-subdir fanout cap at all depths, a global `ShallowBudget` (`4_000` dirs / `2s`),
+   and `container_depth < 2`. Deleted/missing paths in `seen.db` older than 7 days
+   (and past any 14-day churn window) are pruned on persist, and `fast probe` skips
+   30s early wakeups when no yield occurred and disk is above `5 GiB` without an active
+   `>= 2 GiB` plunge.
 
 ## Working rules
 
