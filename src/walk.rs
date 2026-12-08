@@ -313,6 +313,17 @@ fn scan_inprocess(cfg: &Config, root_filter: Option<&Path>, quiet: bool) -> Vec<
     accept(cfg, out)
 }
 
+fn has_cargo_target_name_shape(file_name: &str) -> bool {
+    file_name.ends_with("-target")
+        || file_name.ends_with("_target")
+        || file_name.starts_with("target-")
+        || file_name.starts_with("target_")
+        || file_name.contains("-target-")
+        || file_name.contains("_target_")
+        || file_name.starts_with("cargo-")
+        || file_name.starts_with("cargo_")
+}
+
 pub(crate) fn is_artifact_candidate_dir(path: &Path, names: &HashSet<&str>) -> bool {
     is_artifact_candidate_dir_fast(path, names, true)
 }
@@ -330,12 +341,7 @@ pub(crate) fn is_artifact_candidate_dir_fast(
     }
     if file_name == ".lake"
         || (file_name.ends_with(".dSYM") && !file_name.ends_with(".dylib.dSYM"))
-        || file_name.ends_with("-target")
-        || file_name.ends_with("_target")
-        || file_name.starts_with("target-")
-        || file_name.starts_with("target_")
-        || file_name.starts_with("cargo-")
-        || file_name.starts_with("cargo_")
+        || has_cargo_target_name_shape(file_name)
     {
         return true;
     }
@@ -395,14 +401,7 @@ pub fn is_cargo_target_dir(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    let name_matches = name == "target"
-        || name.ends_with("-target")
-        || name.ends_with("_target")
-        || name.starts_with("target-")
-        || name.starts_with("target_")
-        || name.starts_with("cargo-")
-        || name.starts_with("cargo_")
-        || has_rustc_info;
+    let name_matches = name == "target" || has_cargo_target_name_shape(name) || has_rustc_info;
     if !name_matches {
         return false;
     }
@@ -562,7 +561,10 @@ pub(crate) fn expand_nested_cache_leaves(
         if let Ok(sub_rd) = fs::read_dir(path) {
             for sub_entry in sub_rd.flatten() {
                 if sub_entry.file_type().map(|t| t.is_dir() && !t.is_symlink()).unwrap_or(false) {
-                    candidates.push((sub_entry.path(), Class::AppCache));
+                    let leaf = sub_entry.path();
+                    if is_writable_dir(&leaf) {
+                        candidates.push((leaf, Class::AppCache));
+                    }
                 }
             }
         }
@@ -573,16 +575,20 @@ pub(crate) fn expand_nested_cache_leaves(
             for sub_entry in sub_rd.flatten() {
                 if sub_entry.file_type().map(|t| t.is_dir() && !t.is_symlink()).unwrap_or(false) {
                     let mut found_session = false;
-                    if let Ok(sess_rd) = fs::read_dir(sub_entry.path()) {
+                    let sub_path = sub_entry.path();
+                    if let Ok(sess_rd) = fs::read_dir(&sub_path) {
                         for sess_entry in sess_rd.flatten() {
                             if sess_entry.file_type().map(|t| t.is_dir() && !t.is_symlink()).unwrap_or(false) {
-                                candidates.push((sess_entry.path(), Class::AppCache));
+                                let leaf = sess_entry.path();
+                                if is_writable_dir(&leaf) {
+                                    candidates.push((leaf, Class::AppCache));
+                                }
                                 found_session = true;
                             }
                         }
                     }
-                    if !found_session {
-                        candidates.push((sub_entry.path(), Class::AppCache));
+                    if !found_session && is_writable_dir(&sub_path) {
+                        candidates.push((sub_path, Class::AppCache));
                     }
                 }
             }
@@ -648,19 +654,16 @@ pub(crate) fn enumerate_app_cache_candidates(
         let remaining_levels = 4 - rel_depth;
         let mut current_dirs = vec![scan_from.to_path_buf()];
 
+        // Levels 0..2 (`/private/var/folders`, `<bucket>`, `<user_hash>`) include
+        // `root:wheel 0755` parents that are readable/traversable but NOT writable by
+        // the user; traverse via `read_dir` and enforce `is_writable_dir` only at depth 3+.
         for _ in 1..remaining_levels {
             let mut next_dirs = Vec::new();
             for dir in current_dirs {
-                if !is_writable_dir(&dir) {
-                    continue;
-                }
                 if let Ok(rd) = fs::read_dir(dir) {
                     for entry in rd.flatten() {
                         if entry.file_type().map(|t| t.is_dir() && !t.is_symlink()).unwrap_or(false) {
-                            let p = entry.path();
-                            if is_writable_dir(&p) {
-                                next_dirs.push(p);
-                            }
+                            next_dirs.push(entry.path());
                         }
                     }
                 }
@@ -1722,5 +1725,73 @@ mod tests {
         assert!(measure_paths.contains(&lake_dir));
         assert!(measure_paths.contains(&dsym_dir));
         assert!(measure_paths.contains(&wt_nm));
+    }
+
+    #[test]
+    fn darwin_var_folders_traverses_readonly_root_and_bucket_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let var_folders = tmp.path().join("var/folders");
+        let bucket = var_folders.join("q_");
+        let user_hash = bucket.join("5tskc6890_z2pk73666wb_m40000gn");
+        let temp_dir = user_hash.join("T");
+        let x_dir = user_hash.join("X");
+        let cand_t = temp_dir.join("triplas_partes_dead");
+        let clone_leaf = x_dir.join("com.google.Chrome.code_sign_clone/code_sign_clone.ABC123");
+
+        fs::create_dir_all(&cand_t).unwrap();
+        fs::create_dir_all(&clone_leaf).unwrap();
+        fs::write(cand_t.join("part.parquet"), vec![0u8; 256]).unwrap();
+        fs::write(clone_leaf.join("Google Chrome"), vec![0u8; 256]).unwrap();
+
+        // Simulate `root:wheel 0555/0755` read-only parent buckets (`/private/var/folders` and `q_`)
+        fs::set_permissions(&bucket, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&var_folders, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let cfg = Config {
+            artifact_roots: vec![],
+            app_cache_roots: vec![var_folders.clone()],
+            worktree_repos: vec![],
+            ..Config::default()
+        };
+
+        let jobs = list_jobs(&cfg, None);
+        let paths: HashSet<PathBuf> = jobs
+            .into_iter()
+            .map(|j| match j {
+                ScanJob::Measure { path, .. } | ScanJob::Hunt(path) => path,
+            })
+            .collect();
+
+        // Restore writable bits before tempdir drops
+        fs::set_permissions(&var_folders, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&bucket, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(paths.contains(&cand_t), "writable candidate in T/ must be discovered through read-only parents");
+        assert!(paths.contains(&clone_leaf), "writable Chrome clone leaf in X/ must be discovered through read-only parents");
+    }
+
+    #[test]
+    fn caixote_target_rfc_dirs_classify_as_cargo_artifact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target_dir = tmp.path().join("caixote-target-rfc0575");
+        fs::create_dir_all(target_dir.join("debug")).unwrap();
+        let names: HashSet<&str> = ["target", "node_modules"].into_iter().collect();
+
+        assert!(is_artifact_candidate_dir(&target_dir, &names));
+        assert!(is_cargo_target_dir(&target_dir));
+
+        let cfg = Config {
+            artifact_roots: vec![],
+            app_cache_roots: vec![tmp.path().to_path_buf()],
+            worktree_repos: vec![],
+            ..Config::default()
+        };
+        let jobs = list_jobs(&cfg, None);
+        assert!(jobs.iter().any(|j| matches!(
+            j,
+            ScanJob::Measure { path, class: Class::Artifact } if path == &target_dir
+        )));
     }
 }
