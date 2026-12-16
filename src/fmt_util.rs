@@ -6,6 +6,31 @@ pub fn human(bytes: u64) -> String {
     humansize::format_size(bytes, humansize::BINARY)
 }
 
+/// Human-readable byte size for cleanup reports: base-1024 units
+/// (`B`, `KB`, `MB`, `GB`) with exactly 1 decimal place for values
+/// >= 1024 (`1536` -> `"1.5 KB"`, `GIB` -> `"1.0 GB"`); values below
+/// 1024 render as a whole number + `" B"` (`500` -> `"500 B"`).
+///
+/// Kept alongside [`human`] (humansize, `KiB`, 2 decimals) for legacy
+/// CLI output stability; new reporting surfaces should prefer this.
+pub fn fmt_bytes(bytes: u64) -> String {
+    const UNIT: f64 = 1024.0;
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut idx = 0;
+    let mut scaled = bytes as f64;
+    while idx < UNITS.len() - 1 && scaled >= UNIT {
+        scaled /= UNIT;
+        idx += 1;
+    }
+    if idx == 0 {
+        return format!("{bytes} B");
+    }
+    // Single rounding point: round once to tenths, then format with one
+    // decimal so the explicit zero is preserved (`1.0 GB`, not `1 GB`).
+    let tenths = (scaled * 10.0).round() / 10.0;
+    format!("{tenths:.1} {}", UNITS[idx])
+}
+
 /// Age in days from `t` to `now`. A future mtime counts as 0
 /// (conservative: "too new to evict").
 pub fn age_days(now: SystemTime, t: SystemTime) -> f64 {
