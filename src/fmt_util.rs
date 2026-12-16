@@ -40,9 +40,52 @@ pub fn format_age_days(days: f64) -> String {
     format!("{}d", days.floor() as u64)
 }
 
+/// Parses a human-written size string into bytes, using binary (base-1024)
+/// units — the inverse of [`human`].
+///
+/// Accepted suffixes (case-insensitive, optional whitespace between number
+/// and unit): `B` (1024^0), `KB` (1024^1), `MB` (1024^2), `GB` (1024^3).
+///
+/// Returns `None` for anything else — never panics:
+///
+/// | Input            | Result | Why                                    |
+/// |------------------|--------|----------------------------------------|
+/// | `"10 B"`, `"10B"`| `Some(10)` | happy path, space optional         |
+/// | `"1 kb"`, `"2  MB"` | `Some(...)` | case + arbitrary spacing tolerated |
+/// | `""`, `"   "`    | `None` | empty / whitespace-only                 |
+/// | `"abc"`, `"B"`   | `None` | leading non-digit                       |
+/// | `"-5 B"`, `"+1 KB"` | `None` | sign is not an ASCII digit          |
+/// | `"42"`           | `None` | missing unit (ambiguous)                |
+/// | `"1.5 GB"`       | `None` | decimals out of scope                   |
+/// | `"1 TB"`, `"1 KiB"` | `None` | unsupported suffix                   |
+/// | `"12 34 B"`      | `None` | second run of digits is not a unit      |
+/// | `"99999999999999999999 B"` | `None` | does not fit `u64`           |
+/// | `18446744073709551615 KB` | `None` | `checked_mul` overflow        |
+/// | `"18446744073709551615 B"` | `Some(u64::MAX)` | exactly at the limit |
+///
+/// Pure and deterministic: no clock, no I/O, no global state.
+pub fn parse_size_unit(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let digits_end = s.find(|c: char| !c.is_ascii_digit())?;
+    // No unit at all ("42") is ambiguous: the card requires an explicit suffix.
+    let (digits, unit) = s.split_at(digits_end);
+    let n: u64 = digits.parse().ok()?;
+    let mult: u64 = match unit.trim().to_ascii_uppercase().as_str() {
+        "B" => 1,
+        "KB" => 1024,
+        "MB" => 1024 * 1024,
+        "GB" => 1024 * 1024 * 1024,
+        _ => return None,
+    };
+    n.checked_mul(mult)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::format_age_days;
+    use super::*;
 
     // p0-1 — happy path under one day: whole hours, floor-locked so the
     // 1-day edge never leaks "24h".
@@ -73,5 +116,56 @@ mod tests {
         assert_eq!(format_age_days(f64::NAN), "0h");
         assert_eq!(format_age_days(f64::INFINITY), "0h");
         assert_eq!(format_age_days(f64::NEG_INFINITY), "0h");
+    }
+
+    #[test]
+    fn test_p0_1_parse_size_unit_happy() {
+        // The four literal examples from the card.
+        assert_eq!(parse_size_unit("10 B"), Some(10));
+        assert_eq!(parse_size_unit("1 KB"), Some(1024));
+        assert_eq!(parse_size_unit("2 MB"), Some(2 * 1024 * 1024));
+        assert_eq!(parse_size_unit("1 GB"), Some(1024 * 1024 * 1024));
+        // Format tolerance: no space, lowercase, double space, zero.
+        assert_eq!(parse_size_unit("512B"), Some(512));
+        assert_eq!(parse_size_unit("1 kb"), Some(1024));
+        assert_eq!(parse_size_unit("2  MB"), Some(2 * 1024 * 1024));
+        assert_eq!(parse_size_unit("0 B"), Some(0));
+    }
+
+    #[test]
+    fn test_p0_2_parse_size_unit_invalid_returns_none() {
+        for bad in [
+            "",           // empty
+            "   ",        // whitespace only
+            "abc",        // leading text
+            "-5 B",       // negative
+            "+1 KB",      // explicit sign
+            "1.5 GB",     // decimal (out of scope)
+            "1 TB",       // unit above GB
+            "1 KiB",      // IEC binary suffix not supported
+            "B",          // unit without a number
+            "42",         // number without a unit (ambiguous)
+            "12 34 B",    // digit run is not a unit
+        ] {
+            assert_eq!(parse_size_unit(bad), None, "expected None for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn test_p0_3_parse_size_unit_overflow_and_purity() {
+        // Multiplication overflow (mult = 1024^3 wraps u64::MAX).
+        assert_eq!(parse_size_unit("18446744073709551615 KB"), None);
+        // Parse overflow: the digit run does not fit u64 at all.
+        assert_eq!(parse_size_unit("99999999999999999999 B"), None);
+        // Exact boundary with mult = 1 is valid.
+        assert_eq!(parse_size_unit("18446744073709551615 B"), Some(u64::MAX));
+        // Purity/determinism: same input, same output, twice.
+        let a = parse_size_unit("2 MB");
+        let b = parse_size_unit("2 MB");
+        assert_eq!(a, b);
+        assert_eq!(a, Some(2 * 1024 * 1024));
+        // Neighbors untouched: constants and formatters still hold.
+        assert_eq!(GIB, 1_073_741_824);
+        assert_eq!(human(1024 * 1024 * 1024), "1 GiB");
     }
 }
