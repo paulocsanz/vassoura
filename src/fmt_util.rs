@@ -40,6 +40,35 @@ pub fn format_age_days(days: f64) -> String {
     format!("{}d", days.floor() as u64)
 }
 
+/// Human-readable byte size for cleanup reports: base-1024 units
+/// (`B`, `KB`, `MB`, `GB`) with exactly 1 decimal place for values
+/// >= 1024 (`1536` -> `"1.5 KB"`, `GIB` -> `"1.0 GB"`); values below
+/// 1024 render as a whole number + `" B"` (`500` -> `"500 B"`).
+///
+/// Kept alongside [`human`] (humansize, `KiB`, 2 decimals) for legacy
+/// CLI output stability; new reporting surfaces should prefer this.
+pub fn fmt_bytes(bytes: u64) -> String {
+    const UNIT: f64 = 1024.0;
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut idx = 0;
+    let mut scaled = bytes as f64;
+    while idx < UNITS.len() - 1 && scaled >= UNIT {
+        scaled /= UNIT;
+        idx += 1;
+    }
+    if idx == 0 {
+        return format!("{bytes} B");
+    }
+    // Single rounding point: round once to tenths, and promote if rounding pushes
+    // 1023.9x up to 1024.0 before the final unit (e.g. "1024.0 KB" -> "1.0 MB").
+    let mut tenths = (scaled * 10.0).round() / 10.0;
+    if tenths >= UNIT && idx < UNITS.len() - 1 {
+        tenths = 1.0;
+        idx += 1;
+    }
+    format!("{tenths:.1} {}", UNITS[idx])
+}
+
 /// Parses a human-written size string into bytes, using binary (base-1024)
 /// units — the inverse of [`human`].
 ///
@@ -82,7 +111,6 @@ pub fn parse_size_unit(s: &str) -> Option<u64> {
     };
     n.checked_mul(mult)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,5 +195,47 @@ mod tests {
         // Neighbors untouched: constants and formatters still hold.
         assert_eq!(GIB, 1_073_741_824);
         assert_eq!(human(1024 * 1024 * 1024), "1 GiB");
+    }
+
+    /// P0-1: happy path across all units (B, KB, MB, GB), 1 decimal place.
+    #[test]
+    fn test_p0_fmt_bytes_happy_path_all_units() {
+        assert_eq!(fmt_bytes(500), "500 B");
+        assert_eq!(fmt_bytes(1536), "1.5 KB");
+        assert_eq!(fmt_bytes(1_572_864), "1.5 MB"); // 1.5 * 1024 * 1024
+        assert_eq!(fmt_bytes(1_073_741_824), "1.0 GB"); // explicit zero
+    }
+
+    /// P0-2: zero and exact unit boundaries (base 1024).
+    #[test]
+    fn test_p0_fmt_bytes_zero_and_exact_boundaries() {
+        assert_eq!(fmt_bytes(0), "0 B");
+        assert_eq!(fmt_bytes(1023), "1023 B");
+        assert_eq!(fmt_bytes(1024), "1.0 KB");
+        assert_eq!(fmt_bytes(1024 * 1024), "1.0 MB");
+        assert_eq!(fmt_bytes(1024 * 1024 * 1024), "1.0 GB");
+        // Deterministic: same input, same output.
+        assert_eq!(fmt_bytes(999_999), fmt_bytes(999_999));
+    }
+
+    /// P0-3: no regression on legacy `human` (CLI output stability) +
+    /// rounding of 1 decimal place and large values without panic.
+    #[test]
+    fn test_p0_fmt_bytes_no_regression_on_human_and_large_values() {
+        // Legacy contract locked: humansize BINARY, 2 decimals, KiB suffix.
+        assert_eq!(human(1536), "1.50 KiB");
+        // GIB constant (fmt_util.rs) still renders as exact GB boundary.
+        assert_eq!(fmt_bytes(GIB), "1.0 GB");
+        // Single rounding point: 1_610_612 B = 1.5353... MB -> "1.5 MB".
+        assert_eq!(fmt_bytes(1_610_612), "1.5 MB");
+        // Half-tenth boundary must not double-round upward: 1.545 MB -> "1.5 MB".
+        assert_eq!(fmt_bytes(1_620_000), "1.5 MB");
+        // Rounding at 1023.96+ promotes to 1.0 of the next unit instead of "1024.0".
+        assert_eq!(fmt_bytes(1_048_550), "1.0 MB");
+        assert_eq!(fmt_bytes(1_073_700_000), "1.0 GB");
+        // u64::MAX renders without panic (deterministic, no overflow).
+        let big = fmt_bytes(u64::MAX);
+        assert_eq!(big, fmt_bytes(u64::MAX));
+        assert!(big.ends_with(" GB"));
     }
 }
